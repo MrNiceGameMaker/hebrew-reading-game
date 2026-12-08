@@ -2,6 +2,7 @@
   'use strict';
   const t = window.learnToReadLanguage?.t ?? (value => value);
   const cloud = window.learnToReadCloud;
+  const activity = window.learnToReadActivity;
   const byId = id => document.getElementById(id);
   const dialog = byId('pilot-dialog');
   const form = byId('pilot-consent');
@@ -17,6 +18,7 @@
   let owner, consent, admin, visit, visitId, stage = 'profiles', game = '';
   let tickAt = performance.now(), lastInput = tickAt, active = false, activeMs = 0;
   let saving = false, pendingCheckpoint = false, saved = '', lastWrite = -Infinity, authorization = 0;
+  let reportRequest = 0;
 
   function updateClock() {
     const now = performance.now();
@@ -33,7 +35,8 @@
   }
 
   function renderConsent() {
-    form.hidden = !consent || consent.enabled;
+    form.hidden = !consent || consent.enabled && consent.revision === 2;
+    byId('pilot-save').textContent = consent?.enabled ? t('אישור דוח מפורט') : t('הצטרפות לפיילוט');
     byId('pilot-stop').hidden = !consent?.enabled;
     byId('pilot-family').hidden = !consent?.code;
     byId('pilot-family-code').textContent = consent?.code ?? '';
@@ -42,7 +45,10 @@
 
   async function readAccount(openReport = false) {
     const generation = ++authorization;
+    const previousOwner = owner;
     owner = cloud.pilotAccount();
+    activity.authorize(null);
+    if (previousOwner && previousOwner !== owner) activity.profile('');
     consent = admin = null;
     visit = visitId = null;
     activeMs = 0;
@@ -60,6 +66,8 @@
       if (authorization !== generation) return;
       admin = !!permission;
       consent = fields(preferences);
+      if (consent.enabled && consent.revision === 2 && !reportOnly)
+        activity.authorize({ owner, code: consent.code });
       renderConsent();
       if (consent.enabled && !reportOnly) startVisit();
       if (openReport) {
@@ -141,6 +149,8 @@
     status.textContent = t('טוענים את דוח הפיילוט…');
     const families = new Map();
     const generation = authorization;
+    const request = ++reportRequest;
+    const current = () => !!admin && authorization === generation && reportRequest === request;
     const cutoff = Date.now() - 30 * 86400000;
     try {
       let cursor = '';
@@ -148,7 +158,7 @@
         const query = new URLSearchParams({ pageSize: '100', orderBy: 'updatedAt desc' });
         if (cursor) query.set('pageToken', cursor);
         const result = await cloud.pilotDocument('pilotSessions?' + query);
-        if (generation !== authorization || !admin) return;
+        if (!current()) return;
         for (const document of result?.documents ?? []) {
           const item = fields(document);
           if (item.updatedAt < cutoff) break;
@@ -186,7 +196,7 @@
         ? families.size + t(' משפחות ב־30 הימים האחרונים · השלב האחרון משוער לפי השמירה האחרונה')
         : t('עדיין אין נתוני משחק ממשפחות שהצטרפו.');
     } catch {
-      status.textContent = t('טעינת הדוח נכשלה. בדקו את החיבור וההרשאה ונסו שוב.');
+      if (current()) status.textContent = t('טעינת הדוח נכשלה. בדקו את החיבור וההרשאה ונסו שוב.');
     }
   }
 
@@ -197,7 +207,7 @@
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (!consent || consent.enabled || !owner) return;
+    if (!consent || consent.enabled && consent.revision === 2 || !owner) return;
     const generation = authorization;
     const password = form.querySelector('input[type=password]');
     setBusy(true);
@@ -206,10 +216,11 @@
       if (generation !== authorization) return;
       const code = consent.code ?? [...crypto.getRandomValues(new Uint8Array(6))]
         .map(byte => byte.toString(16).padStart(2, '0')).join('');
-      const next = { code, enabled: true, revision: 1 };
+      const next = { code, enabled: true, revision: 2 };
       await cloud.pilotDocument('pilotConsents/' + encodeURIComponent(owner), next);
       if (generation !== authorization) return;
       consent = next;
+      if (!reportOnly) activity.authorize({ owner, code });
       status.textContent = t('השיתוף הופעל. אפשר למסור למנהל הפיילוט את קוד המשפחה.');
       renderConsent();
       if (!reportOnly) startVisit();
@@ -224,6 +235,7 @@
     const generation = authorization;
     visit = null;
     consent = next;
+    activity.authorize(null);
     setBusy(true);
     try {
       await cloud.pilotDocument('pilotConsents/' + encodeURIComponent(owner), next);
@@ -252,6 +264,15 @@
     cloud.open();
   };
   byId('pilot-admin').onclick = byId('pilot-refresh').onclick = showReport;
+  byId('pilot-details').onclick = async () => {
+    if (!admin) return;
+    const generation = authorization;
+    const request = ++reportRequest;
+    const current = () => !!admin && authorization === generation && reportRequest === request;
+    status.textContent = t('טוענים את דוח הפיילוט…');
+    try { await activity.report(byId('pilot-table'), status, current); }
+    catch { if (current()) status.textContent = t('טעינת הדוח נכשלה. בדקו את החיבור וההרשאה ונסו שוב.'); }
+  };
   async function verifyEmail(send) {
     try {
       await cloud.verifyPilotEmail(send);
@@ -277,6 +298,7 @@
     accountChanged: () => readAccount(reportOnly),
     stage(nextStage, nextGame, completed) {
       if (!Object.hasOwn(stages, nextStage) || nextGame && !Object.hasOwn(games, nextGame)) return;
+      activity.stage(nextStage, nextGame);
       updateClock();
       stage = nextStage;
       game = nextGame;
